@@ -1,0 +1,890 @@
+---
+title: "Perbandingan Ordinary Cluster Bootstrap dan Stratified Cluster Bootstrap pada P0 Sumbagsel 2016–2025"
+author: "Tugas Besar Komputasi Statistik"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: false
+    df_print: paged
+editor_options: 
+  markdown: 
+    wrap: 72
+---
+
+# Pendahuluan
+
+Dokumen ini berisi kode R yang dibuat dengan fungsi dasar dan penjelasan
+pada setiap tahap agar mudah dipelajari. Penelitian membandingkan
+**Ordinary Cluster Bootstrap** dan **Stratified Cluster Bootstrap**
+untuk rata-rata Persentase Penduduk Miskin (P0) kabupaten/kota di
+wilayah Sumbagsel selama 2016–2025.
+
+Tujuan analisis:
+
+1.  Menghitung statistik deskriptif P0 setiap tahun.
+2.  Melakukan Ordinary Cluster Bootstrap.
+3.  Melakukan Stratified Cluster Bootstrap.
+4.  Membandingkan Bootstrap Mean, Bias, Standard Error, dan Confidence
+    Interval 95%.
+5.  Menganalisis statistik lintas tahun, yaitu penurunan P0 2016--2025.
+6.  Memvalidasi Standard Error Bootstrap dengan rumus Standard Error
+    analitis.
+
+## Data penelitian
+
+Dataset berisi 600 observasi: 60 kabupaten/kota selama 10 tahun. Kolom
+yang diperlukan:
+
+-   `Tahun`
+-   `Provinsi`
+-   `Kabupaten/Kota`
+-   `P0 (%)`
+
+**Unit resampling adalah kabupaten/kota.** Jika sebuah kabupaten/kota
+terpilih, seluruh nilai P0 dari 2016 sampai 2025 milik wilayah tersebut
+ikut terpilih. Data tahunan dari satu kabupaten/kota tidak diambil
+secara terpisah.
+
+Rata-rata yang dihitung adalah **rata-rata sederhana dari 60
+kabupaten/kota**. Setiap kabupaten/kota memiliki bobot yang sama, bukan
+rata-rata P0 agregat yang dibobot berdasarkan jumlah penduduk.
+
+# 1. Persiapan
+
+## 1.1 Paket R
+
+Jika paket belum terpasang, jalankan perintah `install.packages()` satu
+kali dengan menghapus tanda komentar `#`.
+
+```{r setup, message=FALSE, warning=FALSE}
+# install.packages("dplyr")
+# install.packages("readr")
+# install.packages("tidyr")
+# install.packages("ggplot2")
+# install.packages("knitr")
+
+library(dplyr)
+library(readr)
+library(tidyr)
+library(ggplot2)
+library(knitr)
+```
+
+## 1.2 Parameter penelitian
+
+`B` adalah jumlah replikasi Bootstrap. Penelitian ini menggunakan 5.000
+replikasi untuk setiap metode. `set.seed()` digunakan agar proses dapat
+direproduksi dengan pengaturan yang sama.
+
+```{r parameter}
+B <- 5000
+SEED <- 123
+
+# Menentukan path relatif terhadap root proyek (mendukung eksekusi dari folder Code maupun root)
+BASE_DIR <- if (dir.exists("Dataset")) "." else ".."
+FILE_DATA <- file.path(BASE_DIR, "Dataset", "Dataset_P0_Sumbagsel_2016-2025.csv")
+DIR_KELUARAN <- file.path(BASE_DIR, "Keluaran")
+
+if (!dir.exists(DIR_KELUARAN)) {
+  dir.create(DIR_KELUARAN, recursive = TRUE)
+}
+```
+
+# 2. Membaca dan memeriksa data
+
+```{r baca-data}
+data <- read_csv(FILE_DATA, show_col_types = FALSE)
+
+data <- data %>%
+  mutate(
+    Tahun = as.integer(Tahun),
+    Provinsi = trimws(as.character(Provinsi)),
+    `Kabupaten/Kota` = trimws(as.character(`Kabupaten/Kota`)),
+    `P0 (%)` = as.numeric(`P0 (%)`)
+  ) %>%
+  arrange(Provinsi, `Kabupaten/Kota`, Tahun)
+
+# Membuat identitas unik untuk setiap kabupaten/kota
+data <- data %>%
+  mutate(
+    Cluster_ID = paste(Provinsi, `Kabupaten/Kota`, sep = "__")
+  )
+
+# Melihat beberapa baris pertama
+head(data)
+```
+
+## 2.1 Pemeriksaan dataset
+
+Pemeriksaan ini memastikan jumlah data, periode, kelengkapan nilai, dan
+keberadaan baris duplikat sesuai dengan rancangan penelitian.
+
+```{r pemeriksaan-data}
+# Ukuran dataset
+dim(data)
+
+# Tahun yang tersedia
+sort(unique(data$Tahun))
+
+# Jumlah kabupaten/kota pada setiap provinsi
+jumlah_cluster_provinsi <- data %>%
+  distinct(Provinsi, Cluster_ID) %>%
+  count(Provinsi, name = "Jumlah_Cluster")
+
+kable(jumlah_cluster_provinsi)
+
+# Memeriksa nilai kosong
+colSums(is.na(data))
+
+# Memeriksa duplikasi kombinasi wilayah dan tahun
+data_duplikat <- data %>%
+  count(Provinsi, `Kabupaten/Kota`, Tahun) %>%
+  filter(n > 1)
+
+data_duplikat
+
+# Memeriksa jumlah tahun pada setiap kabupaten/kota
+jumlah_tahun_cluster <- data %>%
+  distinct(Cluster_ID, Tahun) %>%
+  count(Cluster_ID, name = "Jumlah_Tahun")
+
+table(jumlah_tahun_cluster$Jumlah_Tahun)
+```
+
+Jalankan pemeriksaan otomatis berikut. Jika ada syarat yang tidak
+terpenuhi, R akan menghentikan proses sehingga masalah data dapat
+diperiksa terlebih dahulu.
+
+```{r validasi-data}
+stopifnot(
+  !anyNA(data),
+  nrow(data) == 600,
+  identical(sort(unique(data$Tahun)), 2016:2025),
+  n_distinct(data$Cluster_ID) == 60,
+  nrow(data_duplikat) == 0,
+  all(jumlah_tahun_cluster$Jumlah_Tahun == 10)
+)
+```
+
+# 3. Analisis deskriptif
+
+Analisis deskriptif digunakan untuk melihat gambaran umum P0 setiap
+tahun. Ukuran yang dihitung adalah jumlah data, rata-rata, median,
+minimum, maksimum, dan standar deviasi.
+
+```{r deskriptif}
+statistik_deskriptif <- data %>%
+  group_by(Tahun) %>%
+  summarise(
+    Jumlah_Data = n(),
+    Rata_rata = mean(`P0 (%)`),
+    Median = median(`P0 (%)`),
+    Minimum = min(`P0 (%)`),
+    Maksimum = max(`P0 (%)`),
+    Standar_Deviasi = sd(`P0 (%)`),
+    .groups = "drop"
+  )
+
+kable(statistik_deskriptif, digits = 3)
+
+# Menyimpan hasil deskriptif
+write_csv(statistik_deskriptif, file.path(DIR_KELUARAN, "01_Hasil_Deskriptif_P0.csv"))
+```
+
+## 3.1 Grafik perkembangan rata-rata P0
+
+```{r grafik-tren}
+grafik_tren <- ggplot(
+  statistik_deskriptif,
+  aes(x = Tahun, y = Rata_rata)
+) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  scale_x_continuous(breaks = 2016:2025) +
+  labs(
+    title = "Perkembangan Rata-rata P0 Sumbagsel 2016–2025",
+    x = "Tahun",
+    y = "Rata-rata P0 (%)"
+  ) +
+  theme_minimal()
+
+grafik_tren
+
+ggsave(
+  file.path(DIR_KELUARAN, "grafik_1_tren_p0.png"),
+  grafik_tren,
+  width = 8,
+  height = 5,
+  dpi = 300
+)
+```
+
+# 4. Membentuk matriks cluster
+
+Data diubah menjadi matriks agar seluruh data tahunan dari satu
+kabupaten/kota dapat diambil bersama.
+
+-   Baris matriks menunjukkan tahun.
+-   Kolom matriks menunjukkan kabupaten/kota.
+-   Satu kolom berisi 10 nilai P0 dari satu kabupaten/kota.
+
+Ukuran matriks yang diharapkan adalah 10 × 60.
+
+```{r matriks-cluster}
+data_wide <- data %>%
+  select(Tahun, Cluster_ID, `P0 (%)`) %>%
+  pivot_wider(
+    names_from = Cluster_ID,
+    values_from = `P0 (%)`
+  ) %>%
+  arrange(Tahun)
+
+matriks_cluster <- as.matrix(
+  data_wide %>% select(-Tahun)
+)
+
+rownames(matriks_cluster) <- data_wide$Tahun
+
+# Memeriksa ukuran matriks
+dim(matriks_cluster)
+```
+
+Kita juga perlu mengetahui provinsi dari setiap kolom matriks. Informasi
+ini digunakan untuk Stratified Cluster Bootstrap.
+
+```{r informasi-strata}
+informasi_cluster <- data %>%
+  distinct(Cluster_ID, Provinsi)
+
+strata_provinsi <- informasi_cluster$Provinsi[
+  match(colnames(matriks_cluster), informasi_cluster$Cluster_ID)
+]
+
+# Melihat jumlah cluster pada setiap provinsi
+table(strata_provinsi)
+
+stopifnot(
+  nrow(matriks_cluster) == 10,
+  ncol(matriks_cluster) == 60,
+  length(strata_provinsi) == 60,
+  !anyNA(strata_provinsi)
+)
+```
+
+# 5. Ordinary Cluster Bootstrap
+
+Ordinary Cluster Bootstrap mengambil ulang 60 kabupaten/kota dari
+seluruh wilayah tanpa memisahkan berdasarkan provinsi.
+
+Pada setiap replikasi:
+
+1.  Pilih 60 cluster secara acak dengan pengembalian.
+2.  Ambil seluruh data 10 tahun dari setiap cluster terpilih.
+3.  Hitung rata-rata P0 untuk masing-masing tahun.
+4.  Ulangi proses sebanyak 5.000 kali.
+
+Jumlah kabupaten/kota dari setiap provinsi dapat berubah pada setiap
+replikasi.
+
+```{r fungsi-ordinary}
+boot_ordinary <- function(matriks, B) {
+
+  jumlah_cluster <- ncol(matriks)
+
+  hasil <- matrix(
+    NA,
+    nrow = B,
+    ncol = nrow(matriks)
+  )
+
+  colnames(hasil) <- rownames(matriks)
+
+  for (b in 1:B) {
+
+    # Mengambil 60 cluster dengan pengembalian
+    indeks <- sample(
+      1:jumlah_cluster,
+      size = jumlah_cluster,
+      replace = TRUE
+    )
+
+    # Menghitung rata-rata setiap tahun
+    hasil[b, ] <- rowMeans(
+      matriks[, indeks, drop = FALSE]
+    )
+  }
+
+  return(hasil)
+}
+```
+
+# 6. Stratified Cluster Bootstrap
+
+Stratified Cluster Bootstrap mengambil ulang cluster secara terpisah di
+dalam masing-masing provinsi.
+
+Jumlah cluster yang diambil pada setiap provinsi tetap sama dengan
+jumlah awal. Contohnya, jika suatu provinsi memiliki 10 kabupaten/kota,
+maka pada setiap replikasi tetap diambil 10 cluster dari provinsi
+tersebut.
+
+```{r fungsi-stratified}
+boot_stratified <- function(matriks, strata, B) {
+
+  # Membagi nomor kolom berdasarkan provinsi
+  indeks_strata <- split(
+    1:ncol(matriks),
+    strata
+  )
+
+  hasil <- matrix(
+    NA,
+    nrow = B,
+    ncol = nrow(matriks)
+  )
+
+  colnames(hasil) <- rownames(matriks)
+
+  for (b in 1:B) {
+
+    indeks_terpilih <- c()
+
+    # Mengambil ulang cluster pada setiap provinsi
+    for (i in indeks_strata) {
+
+      sampel_provinsi <- sample(
+        i,
+        size = length(i),
+        replace = TRUE
+      )
+
+      indeks_terpilih <- c(
+        indeks_terpilih,
+        sampel_provinsi
+      )
+    }
+
+    # Menghitung rata-rata setiap tahun
+    hasil[b, ] <- rowMeans(
+      matriks[, indeks_terpilih, drop = FALSE]
+    )
+  }
+
+  return(hasil)
+}
+```
+
+# 7. Menjalankan Bootstrap
+
+Kedua metode dijalankan sebanyak 5.000 replikasi. Seed yang sama
+digunakan sebagai pengaturan awal agar proses dapat direproduksi. Seed
+yang sama tidak berarti sampel kedua metode identik karena mekanisme
+pengambilannya berbeda.
+
+```{r menjalankan-bootstrap}
+set.seed(SEED)
+hasil_ordinary <- boot_ordinary(matriks_cluster, B)
+
+set.seed(SEED)
+hasil_stratified <- boot_stratified(
+  matriks_cluster,
+  strata_provinsi,
+  B
+)
+
+# Memeriksa ukuran hasil
+dim(hasil_ordinary)
+dim(hasil_stratified)
+```
+
+Setiap metode menghasilkan matriks 5.000 × 10. Artinya, terdapat 5.000
+hasil rata-rata Bootstrap untuk masing-masing dari 10 tahun pengamatan.
+
+# 8. Menghitung hasil Bootstrap
+
+Ukuran yang dihitung:
+
+-   **Estimasi asli:** rata-rata P0 dari 60 kabupaten/kota sebelum
+    resampling.
+-   **Bootstrap Mean:** rata-rata dari seluruh hasil resampling.
+-   **Bias:** Bootstrap Mean dikurangi estimasi asli.
+-   **Bootstrap SE:** standar deviasi hasil resampling.
+-   **CI 95%:** persentil 2,5% dan 97,5% hasil resampling.
+-   **Lebar CI:** batas atas dikurangi batas bawah.
+
+```{r fungsi-ringkasan}
+ringkas_bootstrap <- function(hasil, estimasi, nama_metode) {
+
+  bootstrap_mean <- colMeans(hasil)
+  bootstrap_se <- apply(hasil, 2, sd)
+
+  ci_bawah <- apply(
+    hasil,
+    2,
+    quantile,
+    probs = 0.025
+  )
+
+  ci_atas <- apply(
+    hasil,
+    2,
+    quantile,
+    probs = 0.975
+  )
+
+  hasil_ringkasan <- data.frame(
+    Tahun = as.integer(colnames(hasil)),
+    Metode = nama_metode,
+    Estimasi_Asli = as.numeric(estimasi),
+    Bootstrap_Mean = as.numeric(bootstrap_mean),
+    Bias = as.numeric(bootstrap_mean - estimasi),
+    Bootstrap_SE = as.numeric(bootstrap_se),
+    CI_Bawah = as.numeric(ci_bawah),
+    CI_Atas = as.numeric(ci_atas)
+  )
+
+  hasil_ringkasan$Lebar_CI <-
+    hasil_ringkasan$CI_Atas -
+    hasil_ringkasan$CI_Bawah
+
+  return(hasil_ringkasan)
+}
+```
+
+## 8.1 Menggabungkan hasil kedua metode
+
+Estimasi asli dihitung menggunakan rata-rata dari 60 kabupaten/kota
+untuk masing-masing tahun.
+
+```{r hasil-perbandingan}
+estimasi_asli <- rowMeans(matriks_cluster)
+
+hasil_ordinary_ringkas <- ringkas_bootstrap(
+  hasil_ordinary,
+  estimasi_asli,
+  "Ordinary Cluster Bootstrap"
+)
+
+hasil_stratified_ringkas <- ringkas_bootstrap(
+  hasil_stratified,
+  estimasi_asli,
+  "Stratified Cluster Bootstrap"
+)
+
+hasil_perbandingan <- bind_rows(
+  hasil_ordinary_ringkas,
+  hasil_stratified_ringkas
+) %>%
+  arrange(Tahun, Metode)
+
+kable(hasil_perbandingan, digits = 4)
+
+write_csv(
+  hasil_perbandingan,
+  file.path(DIR_KELUARAN, "02_Hasil_Perbandingan_Bootstrap.csv")
+)
+```
+
+# 9. Membandingkan Standard Error dan Confidence Interval
+
+Hasil kedua metode disusun berdampingan agar lebih mudah dibandingkan.
+
+```{r tabel-se-ci}
+perbandingan_se_ci <- hasil_perbandingan %>%
+  select(Tahun, Metode, Bootstrap_SE, Lebar_CI) %>%
+  pivot_wider(
+    names_from = Metode,
+    values_from = c(Bootstrap_SE, Lebar_CI)
+  )
+
+kable(perbandingan_se_ci, digits = 4)
+
+write_csv(
+  perbandingan_se_ci,
+  file.path(DIR_KELUARAN, "03_Perbandingan_SE_dan_CI.csv")
+)
+```
+
+## 9.1 Rata-rata SE dan lebar CI selama 10 tahun
+
+Ringkasan ini merupakan rata-rata deskriptif dari ukuran SE dan lebar CI
+pada sepuluh tahun pengamatan.
+
+```{r ringkasan-total}
+ringkasan_total <- hasil_perbandingan %>%
+  group_by(Metode) %>%
+  summarise(
+    Rata_rata_Bias = mean(Bias),
+    Rata_rata_SE = mean(Bootstrap_SE),
+    Rata_rata_Lebar_CI = mean(Lebar_CI),
+    .groups = "drop"
+  )
+
+kable(ringkasan_total, digits = 4)
+```
+
+Persentase penurunan dihitung dengan membandingkan hasil Stratified
+terhadap hasil Ordinary.
+
+```{r persentase-penurunan}
+SE_ordinary <- ringkasan_total$Rata_rata_SE[
+  ringkasan_total$Metode == "Ordinary Cluster Bootstrap"
+]
+
+SE_stratified <- ringkasan_total$Rata_rata_SE[
+  ringkasan_total$Metode == "Stratified Cluster Bootstrap"
+]
+
+CI_ordinary <- ringkasan_total$Rata_rata_Lebar_CI[
+  ringkasan_total$Metode == "Ordinary Cluster Bootstrap"
+]
+
+CI_stratified <- ringkasan_total$Rata_rata_Lebar_CI[
+  ringkasan_total$Metode == "Stratified Cluster Bootstrap"
+]
+
+penurunan_SE <- 100 * (1 - SE_stratified / SE_ordinary)
+penurunan_CI <- 100 * (1 - CI_stratified / CI_ordinary)
+
+cat("Penurunan rata-rata SE:", round(penurunan_SE, 2), "%\n")
+cat("Penurunan rata-rata lebar CI:", round(penurunan_CI, 2), "%\n")
+```
+
+# 10. Visualisasi hasil
+
+## 10.1 Perbandingan Standard Error
+
+Standard Error menunjukkan penyebaran hasil resampling. Nilai lebih
+kecil menunjukkan distribusi estimasi Bootstrap yang lebih sempit.
+
+```{r grafik-se}
+grafik_se <- ggplot(
+  hasil_perbandingan,
+  aes(x = Tahun, y = Bootstrap_SE, color = Metode)
+) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  scale_x_continuous(breaks = 2016:2025) +
+  labs(
+    title = "Perbandingan Standard Error Bootstrap",
+    x = "Tahun",
+    y = "Standard Error (poin persentase)",
+    color = "Metode"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+
+grafik_se
+
+ggsave(
+  file.path(DIR_KELUARAN, "grafik_2_perbandingan_se.png"),
+  grafik_se,
+  width = 8,
+  height = 5,
+  dpi = 300
+)
+```
+
+## 10.2 Perbandingan Confidence Interval 95%
+
+Grafik menampilkan Bootstrap Mean dan rentang Confidence Interval 95%
+dari kedua metode.
+
+```{r grafik-ci}
+grafik_ci <- ggplot(
+  hasil_perbandingan,
+  aes(x = Tahun, y = Bootstrap_Mean, color = Metode)
+) +
+  geom_pointrange(
+    aes(ymin = CI_Bawah, ymax = CI_Atas),
+    position = position_dodge(width = 0.5)
+  ) +
+  scale_x_continuous(breaks = 2016:2025) +
+  labs(
+    title = "Confidence Interval Bootstrap 95%",
+    x = "Tahun",
+    y = "Rata-rata P0 (%)",
+    color = "Metode"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+
+grafik_ci
+
+ggsave(
+  file.path(DIR_KELUARAN, "grafik_3_perbandingan_ci.png"),
+  grafik_ci,
+  width = 8,
+  height = 5,
+  dpi = 300
+)
+```
+
+## 10.3 Distribusi Bootstrap P0 tahun 2025
+
+Histogram ini membandingkan distribusi 5.000 hasil Bootstrap untuk tahun
+2025. Garis putus-putus menunjukkan estimasi asli. Grafik membantu
+melihat perbedaan penyebaran hasil kedua metode.
+
+```{r grafik-distribusi}
+distribusi_2025 <- bind_rows(
+  data.frame(
+    Metode = "Ordinary Cluster Bootstrap",
+    Nilai = hasil_ordinary[, "2025"]
+  ),
+  data.frame(
+    Metode = "Stratified Cluster Bootstrap",
+    Nilai = hasil_stratified[, "2025"]
+  )
+)
+
+grafik_distribusi <- ggplot(
+  distribusi_2025,
+  aes(x = Nilai, fill = Metode)
+) +
+  geom_histogram(
+    bins = 50,
+    alpha = 0.6,
+    position = "identity"
+  ) +
+  geom_vline(
+    xintercept = estimasi_asli["2025"],
+    linetype = "dashed"
+  ) +
+  labs(
+    title = "Distribusi Bootstrap P0 Tahun 2025",
+    x = "Rata-rata P0 (%)",
+    y = "Frekuensi",
+    fill = "Metode"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+
+grafik_distribusi
+
+ggsave(
+  file.path(DIR_KELUARAN, "grafik_4_distribusi_bootstrap_2025.png"),
+  grafik_distribusi,
+  width = 8,
+  height = 5,
+  dpi = 300
+)
+```
+
+# 11. Statistik lintas tahun
+
+Sejauh ini, setiap tahun dianalisis sendiri-sendiri. Padahal alasan
+memakai cluster adalah karena data satu kabupaten/kota saling berkaitan.
+Karena itu kita menambahkan dua statistik yang memakai **seluruh 10
+tahun** dari satu kabupaten/kota:
+
+-   **Penurunan P0 2016--2025** = P0 tahun 2025 dikurangi P0 tahun 2016.
+    Nilai negatif berarti kemiskinan menurun.
+-   **Rata-rata P0 2016--2025** = rata-rata 10 tahun.
+
+Kedua statistik dihitung dulu untuk setiap kabupaten/kota (satu kolom),
+kemudian rata-ratanya dihitung dari 60 kabupaten/kota. Dengan begitu,
+resampling tetap mengambil satu kabupaten/kota utuh.
+
+```{r matriks-lintas}
+matriks_lintas <- rbind(
+  Penurunan_2016_2025 = matriks_cluster["2025", ] - matriks_cluster["2016", ],
+  Rata_rata_2016_2025 = colMeans(matriks_cluster)
+)
+
+# Ukuran yang diharapkan: 2 baris x 60 kolom
+dim(matriks_lintas)
+
+# Estimasi asli (rata-rata sederhana 60 kabupaten/kota)
+estimasi_lintas <- rowMeans(matriks_lintas)
+estimasi_lintas
+```
+
+Fungsi `boot_ordinary()` dan `boot_stratified()` yang sudah dibuat dapat
+dipakai lagi tanpa diubah, karena keduanya bekerja pada matriks apa pun
+yang kolomnya adalah cluster.
+
+```{r bootstrap-lintas}
+set.seed(SEED)
+hasil_ordinary_lintas <- boot_ordinary(matriks_lintas, B)
+
+set.seed(SEED)
+hasil_stratified_lintas <- boot_stratified(
+  matriks_lintas,
+  strata_provinsi,
+  B
+)
+```
+
+Fungsi ringkasan berikut sama dengan sebelumnya, tetapi memakai nama
+statistik (bukan tahun) sebagai penanda baris.
+
+```{r ringkasan-lintas}
+ringkas_lintas <- function(hasil, estimasi, nama_metode) {
+
+  hasil_ringkasan <- data.frame(
+    Statistik = colnames(hasil),
+    Metode = nama_metode,
+    Estimasi_Asli = as.numeric(estimasi),
+    Bootstrap_Mean = as.numeric(colMeans(hasil)),
+    Bias = as.numeric(colMeans(hasil) - estimasi),
+    Bootstrap_SE = as.numeric(apply(hasil, 2, sd)),
+    CI_Bawah = as.numeric(apply(hasil, 2, quantile, probs = 0.025)),
+    CI_Atas = as.numeric(apply(hasil, 2, quantile, probs = 0.975))
+  )
+
+  hasil_ringkasan$Lebar_CI <-
+    hasil_ringkasan$CI_Atas -
+    hasil_ringkasan$CI_Bawah
+
+  return(hasil_ringkasan)
+}
+
+hasil_lintas_tahun <- bind_rows(
+  ringkas_lintas(hasil_ordinary_lintas, estimasi_lintas,
+                 "Ordinary Cluster Bootstrap"),
+  ringkas_lintas(hasil_stratified_lintas, estimasi_lintas,
+                 "Stratified Cluster Bootstrap")
+) %>%
+  arrange(Statistik, Metode)
+
+kable(hasil_lintas_tahun, digits = 4)
+
+write_csv(
+  hasil_lintas_tahun,
+  file.path(DIR_KELUARAN, "05_Hasil_Statistik_Lintas_Tahun.csv")
+)
+```
+
+Cara membaca: pada statistik **penurunan P0**, Bootstrap Mean dan CI
+menunjukkan seberapa besar penurunan kemiskinan dari 2016 ke 2025 dan
+seberapa pasti angka tersebut. Jika CI tidak memuat nol, penurunannya
+konsisten pada hasil resampling. Bandingkan kembali SE dan lebar CI
+kedua metode.
+
+# 12. Validasi dengan Standard Error analitis
+
+Standard Error juga dapat dihitung langsung dengan rumus, tanpa
+resampling. Hasil rumus ini dipakai sebagai **tolok ukur**: jika kode
+Bootstrap benar, SE Bootstrap harus mendekati SE analitis (rasio
+mendekati 1).
+
+Rumus yang dipakai (varians dihitung dengan pembagi $n$, sesuai dengan
+varians yang dipakai Bootstrap):
+
+-   **Ordinary:** $SE = \sqrt{s^2 / N}$
+-   **Stratified:** $SE = \sqrt{\sum_h (n_h/N)^2 \, s_h^2 / n_h}$
+
+dengan $N = 60$ cluster, $n_h$ jumlah cluster pada provinsi ke-$h$, dan
+$s_h^2$ varians antarcluster di dalam provinsi tersebut.
+
+```{r fungsi-se-analitis}
+se_analitis_ordinary <- function(matriks) {
+
+  N <- ncol(matriks)
+  hasil <- numeric(nrow(matriks))
+
+  for (k in 1:nrow(matriks)) {
+    x <- matriks[k, ]
+    varians <- mean((x - mean(x))^2)
+    hasil[k] <- sqrt(varians / N)
+  }
+
+  names(hasil) <- rownames(matriks)
+  return(hasil)
+}
+
+se_analitis_stratified <- function(matriks, strata) {
+
+  N <- ncol(matriks)
+  indeks_strata <- split(1:N, strata)
+  hasil <- numeric(nrow(matriks))
+
+  for (k in 1:nrow(matriks)) {
+    x <- matriks[k, ]
+    jumlah_ragam <- 0
+
+    for (i in indeks_strata) {
+      n_h <- length(i)
+      varians_h <- mean((x[i] - mean(x[i]))^2)
+      jumlah_ragam <- jumlah_ragam + (n_h / N)^2 * varians_h / n_h
+    }
+
+    hasil[k] <- sqrt(jumlah_ragam)
+  }
+
+  names(hasil) <- rownames(matriks)
+  return(hasil)
+}
+```
+
+Perbandingan untuk rata-rata P0 setiap tahun:
+
+```{r validasi-tahunan}
+se_analitis_o <- se_analitis_ordinary(matriks_cluster)
+se_analitis_s <- se_analitis_stratified(matriks_cluster, strata_provinsi)
+
+tabel_validasi <- data.frame(
+  Tahun = as.integer(rownames(matriks_cluster)),
+  SE_Boot_Ordinary = hasil_ordinary_ringkas$Bootstrap_SE,
+  SE_Analitis_Ordinary = as.numeric(se_analitis_o),
+  SE_Boot_Stratified = hasil_stratified_ringkas$Bootstrap_SE,
+  SE_Analitis_Stratified = as.numeric(se_analitis_s)
+)
+
+tabel_validasi$Rasio_Ordinary <-
+  tabel_validasi$SE_Boot_Ordinary / tabel_validasi$SE_Analitis_Ordinary
+tabel_validasi$Rasio_Stratified <-
+  tabel_validasi$SE_Boot_Stratified / tabel_validasi$SE_Analitis_Stratified
+
+kable(tabel_validasi, digits = 4)
+
+write_csv(
+  tabel_validasi,
+  file.path(DIR_KELUARAN, "04_Validasi_SE_Bootstrap_vs_Analitis.csv")
+)
+```
+
+Perbandingan untuk dua statistik lintas tahun:
+
+```{r validasi-lintas}
+se_lintas_o <- se_analitis_ordinary(matriks_lintas)
+se_lintas_s <- se_analitis_stratified(matriks_lintas, strata_provinsi)
+
+tabel_validasi_lintas <- data.frame(
+  Statistik = rownames(matriks_lintas),
+  SE_Boot_Ordinary = apply(hasil_ordinary_lintas, 2, sd),
+  SE_Analitis_Ordinary = as.numeric(se_lintas_o),
+  SE_Boot_Stratified = apply(hasil_stratified_lintas, 2, sd),
+  SE_Analitis_Stratified = as.numeric(se_lintas_s)
+)
+
+kable(tabel_validasi_lintas, digits = 4, row.names = FALSE)
+```
+
+Jika rasio berada di sekitar 1, berarti SE Bootstrap sesuai dengan rumus
+teori. Ini juga menjelaskan mengapa SE Stratified lebih kecil: rumus
+stratified hanya memakai variasi **di dalam** provinsi, sedangkan
+variasi **antarprovinsi** tidak ikut dihitung.
+
+# 13. Cara membaca hasil
+
+1.  **Bootstrap Mean** dibandingkan dengan estimasi asli untuk melihat
+    apakah rata-rata hasil resampling berada dekat dengan rata-rata data
+    awal.
+2.  **Bias** yang mendekati nol menunjukkan selisih Bootstrap Mean
+    dengan estimasi asli relatif kecil.
+3.  **Standard Error** yang lebih kecil menunjukkan penyebaran hasil
+    Bootstrap yang lebih sempit.
+4.  **Confidence Interval 95%** dibentuk dari persentil 2,5% sampai
+    97,5% hasil resampling.
+5.  **Lebar CI** yang lebih kecil menunjukkan rentang interval yang
+    lebih sempit.
+
+Jika Stratified Cluster Bootstrap memiliki SE dan lebar CI lebih kecil,
+kita dapat menyatakan bahwa pada dataset dan rancangan resampling ini,
+hasil Stratified memiliki penyebaran yang lebih sempit. Hal tersebut
+tidak otomatis membuktikan bahwa estimasinya lebih akurat atau bahwa
+Stratified selalu lebih baik untuk semua dataset.
